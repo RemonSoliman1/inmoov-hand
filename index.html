@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>InMoov Hand – Gesture Control</title>
+<style>
+body {
+  background:#111;
+  color:#0f0;
+  font-family:monospace;
+  text-align:center;
+}
+video, canvas { width:95%; max-width:420px; }
+#gesture { font-size:18px; font-weight:bold; }
+.active { color:yellow; }
+</style>
+</head>
+
+<body>
+<h2>InMoov Hand – Gesture Control</h2>
+
+<button onclick="connectBLE()">Connect BLE</button>
+
+<h3 id="ble" style="color:red;">BLE: Not Connected</h3>
+<h3 id="detect">Hand: Not Detected</h3>
+<h3 id="gesture">Gesture: None</h3>
+<h4 id="tx">TX: —</h4>
+
+<div>
+  <button onclick="train('CUSTOM_1')">Train Custom 1</button>
+  <button onclick="train('CUSTOM_2')">Train Custom 2</button>
+</div>
+
+<div style="position:relative; display:inline-block;">
+  <video id="video" autoplay playsinline style="transform:scaleX(-1);"></video>
+  <canvas id="canvas"
+    style="position:absolute; top:0; left:0; pointer-events:none;"></canvas>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<script>
+/* ================= GLOBAL STATE ================= */
+let bleChar = null;
+let cvLockUntil = 0;
+
+const ALPHA = 0.25;
+let smooth = [0,0,0,0,0];
+let initialized = false;
+
+// Hold timers
+let openStart = null;
+let fistStart = null;
+const HOLD_TIME = 700;
+
+// Custom gestures
+let trained = {};
+let customHold = {};
+const CUSTOM_HOLD_TIME = 500;
+
+// Wave detection
+let lastX = null;
+let waveCount = 0;
+let lastWave = 0;
+
+/* ================= BLE ================= */
+async function connectBLE(){
+  const device = await navigator.bluetooth.requestDevice({
+    filters:[{name:"InMoov-Hand"}],
+    optionalServices:["12345678-1234-1234-1234-123456789012"]
+  });
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(
+    "12345678-1234-1234-1234-123456789012");
+  bleChar = await service.getCharacteristic(
+    "abcdef12-3456-7890-abcd-ef1234567890");
+
+  document.getElementById("ble").innerText="BLE: Connected";
+  document.getElementById("ble").style.color="lime";
+}
+
+function send(v){
+  if(bleChar)
+    bleChar.writeValue(new TextEncoder().encode(v));
+}
+
+/* ================= UI ================= */
+function setGestureUI(name){
+  const g=document.getElementById("gesture");
+  g.innerText="Gesture: "+name;
+  g.className="active";
+}
+function clearGestureUI(){
+  const g=document.getElementById("gesture");
+  g.innerText="Gesture: None";
+  g.className="";
+}
+
+/* ================= TRAINING ================= */
+function train(name){
+  trained[name] = [...smooth];
+  alert("Gesture trained: " + name);
+}
+function match(cur, tpl){
+  let err=0;
+  for(let i=0;i<5;i++)
+    err+=Math.abs(cur[i]-tpl[i]);
+  return err < 70; // 🔴 tight threshold
+}
+
+/* ================= MEDIAPIPE ================= */
+const video=document.getElementById("video");
+const canvas=document.getElementById("canvas");
+const ctx=canvas.getContext("2d");
+
+const hands=new Hands({
+  locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+
+hands.setOptions({
+  maxNumHands:1,
+  modelComplexity:1,
+  minDetectionConfidence:0.7,
+  minTrackingConfidence:0.7,
+  selfieMode:true
+});
+
+const BONES=[
+ [0,1],[1,2],[2,3],[3,4],
+ [0,5],[5,6],[6,7],[7,8],
+ [0,9],[9,10],[10,11],[11,12],
+ [0,13],[13,14],[14,15],[15,16],
+ [0,17],[17,18],[18,19],[19,20]
+];
+
+function ang(a,b,c){
+  let ab={x:a.x-b.x,y:a.y-b.y};
+  let cb={x:c.x-b.x,y:c.y-b.y};
+  return Math.acos(
+    (ab.x*cb.x+ab.y*cb.y) /
+    (Math.hypot(ab.x,ab.y)*Math.hypot(cb.x,cb.y))
+  ) * 180/Math.PI;
+}
+
+hands.onResults(res=>{
+  const vw=video.videoWidth, vh=video.videoHeight;
+  if(!vw||!vh) return;
+  canvas.width=vw; canvas.height=vh;
+  ctx.clearRect(0,0,vw,vh);
+
+  if(!res.multiHandLandmarks || res.multiHandLandmarks.length===0){
+    document.getElementById("detect").innerText="Hand: Not Detected";
+    return;
+  }
+
+  document.getElementById("detect").innerText="Hand: Detected";
+  const lm=res.multiHandLandmarks[0];
+
+  // Draw AR skeleton
+  ctx.strokeStyle="#00ff00";
+  ctx.fillStyle="#00ff00";
+  BONES.forEach(([a,b])=>{
+    ctx.beginPath();
+    ctx.moveTo(lm[a].x*vw,lm[a].y*vh);
+    ctx.lineTo(lm[b].x*vw,lm[b].y*vh);
+    ctx.stroke();
+  });
+  lm.forEach(p=>{
+    ctx.beginPath();
+    ctx.arc(p.x*vw,p.y*vh,5,0,2*Math.PI);
+    ctx.fill();
+  });
+
+  // Finger angles
+  let raw=[
+    ang(lm[1],lm[2],lm[4]),
+    ang(lm[5],lm[6],lm[8]),
+    ang(lm[9],lm[10],lm[12]),
+    ang(lm[13],lm[14],lm[16]),
+    ang(lm[17],lm[18],lm[20])
+  ].map(a=>Math.min(Math.max((180-a)*1.5,0),180));
+
+  if(!initialized){ smooth=[...raw]; initialized=true; }
+  for(let i=0;i<5;i++)
+    smooth[i]=ALPHA*raw[i]+(1-ALPHA)*smooth[i];
+
+  const now=Date.now();
+
+  /* ===== 1️⃣ WAVE (highest priority) ===== */
+  let palmX=lm[0].x;
+  if(lastX!==null && Math.abs(palmX-lastX)>0.12){
+    waveCount++; lastWave=now;
+  }
+  lastX=palmX;
+  if(now-lastWave>700) waveCount=0;
+
+  if(waveCount>=6 && now>cvLockUntil){
+    send("CMD:TEST");
+    setGestureUI("WAVE");
+    cvLockUntil=now+3000;
+    waveCount=0;
+    return;
+  }
+
+  /* ===== 2️⃣ CUSTOM GESTURES ===== */
+  for(const name in trained){
+    if(match(smooth, trained[name])){
+      if(!customHold[name]) customHold[name]=now;
+      if(now-customHold[name]>CUSTOM_HOLD_TIME && now>cvLockUntil){
+        send("CMD:TEST");
+        setGestureUI("CUSTOM: "+name);
+        cvLockUntil=now+3000;
+        customHold[name]=null;
+        return;
+      }
+    } else customHold[name]=null;
+  }
+
+  /* ===== 3️⃣ FIST (ignore thumb) ===== */
+  const fistCond =
+    smooth[1]>140 && smooth[2]>140 &&
+    smooth[3]>140 && smooth[4]>140;
+
+  if(fistCond){
+    if(!fistStart) fistStart=now;
+    if(now-fistStart>HOLD_TIME && now>cvLockUntil){
+      send("CMD:FIST");
+      setGestureUI("FIST");
+      cvLockUntil=now+2000;
+      fistStart=null;
+      return;
+    }
+  } else fistStart=null;
+
+  /* ===== 4️⃣ OPEN (ignore thumb) ===== */
+  const openCond =
+    smooth[1]<30 && smooth[2]<30 &&
+    smooth[3]<30 && smooth[4]<30;
+
+  if(openCond){
+    if(!openStart) openStart=now;
+    if(now-openStart>HOLD_TIME && now>cvLockUntil){
+      send("CMD:OPEN");
+      setGestureUI("OPEN");
+      cvLockUntil=now+300;
+      openStart=null;
+      return;
+    }
+  } else openStart=null;
+
+  /* ===== 5️⃣ LIVE CV MODE ===== */
+  if(now<cvLockUntil) return;
+
+  clearGestureUI();
+  let packet=smooth.map(v=>Math.round(v)).join(",");
+  send(packet);
+  document.getElementById("tx").innerText="TX: "+packet;
+});
+
+new Camera(video,{
+  onFrame:async()=>{
+    if(video.videoWidth)
+      await hands.send({image:video});
+  },
+  width:640,
+  height:480
+}).start();
+</script>
+</body>
+</html>
