@@ -81,12 +81,17 @@ button, select{
   <button onclick="train('CUSTOM_2')">Train Custom 2</button>
 </div>
 
+<!-- Add download button here -->
+<div class="row">
+  <button onclick="downloadCSV()">Download Control Data</button>
+</div>
+
 <div style="position:relative;display:inline-block;">
   <video id="video" autoplay playsinline style="transform:scaleX(-1)"></video>
   <canvas id="canvas" style="position:absolute;top:0;left:0"></canvas>
 </div>
 
-<!-- ================= ORIGINAL SCRIPT (UNCHANGED) ================= -->
+<!-- ================= ORIGINAL SCRIPT (CORRECTED) ================= -->
 
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
@@ -104,10 +109,14 @@ let smoothRobot=[0,0,0,0,0];
 let initialized=false;
 let commandWrist=null;
 let lastCommand=null;
+let vw=0, vh=0; // Add canvas dimensions
 
 /* Training */
 let trained={}, customHold={};
 const CUSTOM_HOLD_TIME=500;
+/* ===== DATA LOGGING (CONTROL-1) ===== */
+let logData = [];
+let logStartTime = null;
 
 /* ================= BLE ================= */
 async function connectBLE(){
@@ -234,6 +243,37 @@ function poseError(a,b){
   return {mean:sum/5, finger:wi+1};
 }
 
+/* ================= DATA LOGGING ================= */
+function recordData(){
+  if (!logStartTime) logStartTime = performance.now();
+
+  // Log only index finger (Control-1 simplification)
+  logData.push({
+    time: (performance.now() - logStartTime) / 1000, // seconds
+    theta_ref: smoothHuman[1],   // index finger (reference)
+    theta_out: smoothRobot[1]    // index finger (output)
+  });
+}
+
+function downloadCSV(){
+  if(logData.length === 0){
+    alert("No data to download!");
+    return;
+  }
+  
+  let csv = "time,theta_ref,theta_out\n";
+
+  logData.forEach(d => {
+    csv += `${d.time.toFixed(3)},${d.theta_ref.toFixed(2)},${d.theta_out.toFixed(2)}\n`;
+  });
+
+  const blob = new Blob([csv], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "control_data.csv";
+  a.click();
+}
+
 /* ================= RESULTS ================= */
 hands.onResults(res=>{
   vw=video.videoWidth; vh=video.videoHeight;
@@ -280,6 +320,9 @@ hands.onResults(res=>{
     for(let i=0;i<5;i++)
       smoothRobot[i]=ALPHA*raw[i]+(1-ALPHA)*smoothRobot[i];
     robotAngles.innerText="InMoov: "+smoothRobot.map(v=>v.toFixed(0)).join(",");
+    
+    // Record data when robot hand is present
+    recordData();
   }
 
   const now=Date.now();
@@ -297,9 +340,12 @@ hands.onResults(res=>{
       setGesture("CALIBRATION");
       status.innerText="Calibration sequence running";
       send("CMD:CAL_SEQ");
+      customHold.CAL=null;
       return;
     }
-  } else customHold.CAL=null;
+  } else {
+    customHold.CAL=null;
+  }
 
   for(const k in trained){
     if(match(smoothHuman,trained[k])){
